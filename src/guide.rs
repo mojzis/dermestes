@@ -5,8 +5,8 @@
 //! bytes. There is no guide text in this file, and there must never be: a
 //! second copy is a copy that drifts.
 //!
-//! `guide` needs no repository and no `git`. Topic selection reads one file,
-//! `./pyproject.toml`, and nothing else.
+//! `guide` needs no repository and no `git`. Topic selection reads
+//! `./pyproject.toml`, looks for `./dermestes.toml`, and nothing else.
 
 use std::path::Path;
 
@@ -65,12 +65,16 @@ pub enum Selection {
     Auto(bool),
 }
 
-/// Whether `dir/pyproject.toml` has a `[tool.dermestes]` table.
+/// Whether `dir/pyproject.toml` has a `[tool.dermestes]` table, or
+/// `dir/dermestes.toml` exists.
 ///
 /// Unreadable or unparseable files are "not configured", not errors: a guide
 /// that refuses to print has failed at its one job.
 #[must_use]
 pub fn is_configured(dir: &Path) -> bool {
+    if dir.join("dermestes.toml").exists() {
+        return true;
+    }
     let Ok(contents) = std::fs::read_to_string(dir.join("pyproject.toml")) else {
         return false;
     };
@@ -101,7 +105,7 @@ pub fn render(topic: Topic, selection: Selection) -> String {
             format!("# dermestes guide: not configured here -> {}", topic.name())
         }
         Selection::Auto(true) => {
-            format!("# dermestes guide: configured via [tool.dermestes] -> {}", topic.name())
+            format!("# dermestes guide: configured here -> {}", topic.name())
         }
     };
     format!("{header}\n\n{}", topic.text())
@@ -143,6 +147,9 @@ mod tests {
 
         std::fs::write(tmp.path().join("pyproject.toml"), "[tool.dermestes\n").expect("write");
         assert!(!is_configured(tmp.path()), "malformed is not configured, not an error");
+
+        std::fs::write(tmp.path().join("dermestes.toml"), "").expect("write");
+        assert!(is_configured(tmp.path()), "a repository with no pyproject.toml uses this");
     }
 
     #[test]

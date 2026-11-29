@@ -21,6 +21,8 @@ toml = "1.1.4"
 tree-sitter = "0.27"
 # The Python grammar for tree-sitter.
 tree-sitter-python = "0.25"
+# The Kotlin grammar (amendment 7); the only candidate that builds against tree-sitter 0.27.
+tree-sitter-kotlin-ng = "1.1"
 # gitignore-aware directory walk, copied from biston's discovery.
 ignore = "0.4"
 # `exclude`, `test-paths` and `public` globs.

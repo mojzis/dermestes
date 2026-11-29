@@ -24,6 +24,8 @@ pub enum FnKind {
     Method,
     /// Bound to the class: the first parameter is `cls`.
     ClassMethod,
+    /// No receiver in the parameter list: a `@staticmethod`, or any Kotlin
+    /// member or constructor (its `this` is not a parameter).
     StaticMethod,
 }
 
@@ -49,6 +51,8 @@ pub struct Param {
 #[derive(Debug, Clone)]
 pub struct Function {
     pub file: usize,
+    /// A Kotlin constructor is `__init__` too, so `Class(...)` resolves the
+    /// same way; its `qualname` says `Class.constructor`.
     pub name: String,
     /// Dotted through enclosing classes and functions: `Transcript.done`.
     pub qualname: String,
@@ -68,6 +72,19 @@ pub struct Function {
     pub is_async: bool,
     pub keep: Keep,
     pub body: Body,
+    /// `_x` and not a dunder; in Kotlin, the `private` modifier.
+    pub private: bool,
+    /// Kotlin spells every override: `Some(true)` with the `override`
+    /// modifier. `None` in Python, where the hierarchy decides.
+    pub overrides: Option<bool>,
+    /// Kotlin: `open`, `abstract` or an interface member, so a subclass may
+    /// override it.
+    pub open: bool,
+    /// Kotlin: called by a convention or from outside, like a Python dunder:
+    /// an `operator` function, `main`, an `expect`/`actual`/`external`
+    /// declaration, anything in a `@file:JvmName` file, a `data class`
+    /// constructor.
+    pub by_convention: bool,
 }
 
 /// A function's body, excluding its docstring, as `pass-through` reads it.
@@ -126,6 +143,9 @@ pub enum Callee {
     /// Some attribute call we cannot follow, `x().m(...)`; `cls(...)` and
     /// `type(self)(...)` are `__init__`.
     Unknown(String),
+    /// Kotlin `f(...)`: a member of an enclosing class through an implicit
+    /// `this`, a local function, or a name of the package or an import.
+    Implicit(String),
 }
 
 #[derive(Debug, Clone)]
@@ -137,8 +157,14 @@ pub struct Call {
     pub args: Vec<Arg>,
     /// Has a `*x` or `**x` argument: which parameters it binds is unknown.
     pub splat: bool,
-    /// Under `if __name__ == "__main__":`.
+    /// Under `if __name__ == "__main__":`; in Kotlin, inside `fun main`.
     pub under_main: bool,
+    /// Kotlin: the last argument is a trailing lambda, which binds to the
+    /// last parameter whatever its position.
+    pub trailing: bool,
+    /// Kotlin: inside a lambda or an extension function, where an implicit
+    /// receiver we cannot see may take a bare call.
+    pub scoped: bool,
 }
 
 /// A function or class body. Class bodies are skipped when a nested function
@@ -227,6 +253,10 @@ impl Walker<'_> {
             is_async: node.child(0).is_some_and(|first| first.kind() == "async"),
             keep: self.header_keep(node),
             body,
+            private: name.starts_with('_') && !(name.starts_with("__") && name.ends_with("__")),
+            overrides: None,
+            open: false,
+            by_convention: false,
         });
         self.forward = forward.map(|call| (call, id));
         if top {
@@ -414,6 +444,8 @@ impl Walker<'_> {
                 args,
                 splat,
                 under_main: self.under_main,
+                trailing: false,
+                scoped: false,
             });
         }
     }

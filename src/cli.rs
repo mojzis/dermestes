@@ -18,11 +18,11 @@ use crate::discovery::Tree;
 use crate::index::{Index, Parsed};
 use crate::{const_param, dead_code, discovery, git, guide, one_impl, pass_through};
 
-const ABOUT: &str = "Finds Python abstractions that have not earned their keep.";
+const ABOUT: &str = "Finds Python and Kotlin abstractions that have not earned their keep.";
 
 const LONG_ABOUT: &str = "\
-dermestes reports abstractions with a single user — an ABC or Protocol with one \
-implementation, a function with one caller, a parameter nobody varies — as \
+dermestes reports abstractions with a single user — an ABC, Protocol or interface \
+with one implementation, a function with one caller, a parameter nobody varies — as \
 deletion candidates, each with its evidence and a concrete simplification.
 
 By default it reports only what the working tree's changes (staged plus \
@@ -31,7 +31,8 @@ because counting users needs it.";
 
 const AFTER_LONG_HELP: &str = "\
 `dermestes guide` prints agent-facing instructions: `setup` until pyproject.toml \
-has a [tool.dermestes] table, `triage` after; `tune` only when asked for.
+has a [tool.dermestes] table or dermestes.toml exists, `triage` after; `tune` \
+only when asked for.
 
 Exit codes:
 
@@ -74,7 +75,7 @@ pub enum Format {
 pub enum Command {
     /// Print agent-facing instructions.
     Guide {
-        /// Which instructions to print; detected from ./pyproject.toml if omitted.
+        /// Which instructions to print; detected from the config in . if omitted.
         #[arg(value_enum)]
         topic: Option<guide::Topic>,
     },
@@ -111,8 +112,37 @@ impl Finding {
     }
 }
 
-/// Every enabled check over `index`, sorted by path, then line.
-fn run_checks(index: &Index, config: &Config, tree: &Tree) -> Vec<Finding> {
+/// The checks that report on Kotlin so far. Each one is switched on at its
+/// labelling gate (`docs/plans/BUILD_PROMPT_KOTLIN.md`, stage 3); this list
+/// goes away with the last one.
+const KOTLIN_CHECKS: &[&str] = &[];
+
+/// Every enabled check over each language's index, as one list sorted by
+/// path, then line.
+fn run_checks(parsed: Parsed, config: &Config, tree: &Tree) -> Vec<Finding> {
+    let [python, kotlin] = parsed.into_indexes(&tree.jvm_words);
+    let mut findings = check_index(&python, config, tree, &|_| true);
+    if !kotlin.files.is_empty() {
+        findings.extend(check_index(&kotlin, config, tree, &|id| KOTLIN_CHECKS.contains(&id)));
+    }
+    findings.sort_by(|a, b| a.path_line().cmp(&b.path_line()));
+    findings
+}
+
+fn check_index(
+    index: &Index,
+    config: &Config,
+    tree: &Tree,
+    ready: &dyn Fn(&str) -> bool,
+) -> Vec<Finding> {
+    let config = &Config {
+        disable: [one_impl::ID, const_param::ID, pass_through::ID, dead_code::ID]
+            .into_iter()
+            .filter(|id| !config.enabled(id) || !ready(id))
+            .map(str::to_owned)
+            .collect(),
+        ..config.clone()
+    };
     let mut findings = Vec::new();
     if config.enabled(one_impl::ID) {
         findings.extend(one_impl::run(index, config).into_iter().map(Finding::OneImpl));
@@ -127,7 +157,6 @@ fn run_checks(index: &Index, config: &Config, tree: &Tree) -> Vec<Finding> {
     if config.enabled(dead_code::ID) {
         findings.extend(dead_code::run(index, config, tree).into_iter().map(Finding::DeadCode));
     }
-    findings.sort_by(|a, b| a.path_line().cmp(&b.path_line()));
     findings
 }
 
@@ -176,10 +205,10 @@ impl Cli {
         }
         let tree = discovery::discover(root, &config.exclude)?;
         let head = Parsed::new(&tree.files, &tree.projects, &config);
-        let Some(base) = base else { return Ok(run_checks(&head.into_index(), &config, &tree)) };
-        let before = run_checks(&head.with_sources(&base, &config).into_index(), &config, &tree);
+        let Some(base) = base else { return Ok(run_checks(head, &config, &tree)) };
+        let before = run_checks(head.with_sources(&base, &config), &config, &tree);
         let before: HashSet<_> = before.iter().map(Finding::key).collect();
-        let mut findings = run_checks(&head.into_index(), &config, &tree);
+        let mut findings = run_checks(head, &config, &tree);
         findings.retain(|finding| !before.contains(&finding.key()));
         Ok(findings)
     }
@@ -187,10 +216,15 @@ impl Cli {
 
 /// The nearest ancestor holding `.git` (a directory, or the file a linked
 /// worktree or submodule has), else the nearest holding `pyproject.toml`,
-/// else `cwd`. Counting users needs the whole project, not the cwd's subtree.
+/// else the nearest holding a Gradle settings file, else `cwd`. Counting
+/// users needs the whole project, not the cwd's subtree.
 fn project_root(cwd: &Path) -> PathBuf {
     let nearest = |marker: &str| cwd.ancestors().find(|dir| dir.join(marker).exists());
-    nearest(".git").or_else(|| nearest("pyproject.toml")).unwrap_or(cwd).to_path_buf()
+    [".git", "pyproject.toml", "settings.gradle.kts", "settings.gradle"]
+        .into_iter()
+        .find_map(nearest)
+        .unwrap_or(cwd)
+        .to_path_buf()
 }
 
 /// A function's `const-param` findings print as one block.
@@ -269,7 +303,12 @@ fn write_const_param(out: &mut impl Write, group: &[&const_param::Finding]) -> R
 }
 
 fn write_one_impl(out: &mut impl Write, finding: &one_impl::Finding) -> Result<()> {
-    let what = if finding.kind == "ABC" { "abstract methods" } else { "methods" };
+    let what = match finding.kind {
+        "ABC" => "abstract methods",
+        "interface" => "members",
+        "abstract class" => "abstract members",
+        _ => "methods",
+    };
     let site = &finding.site;
     let implementation = &finding.implementation;
     writeln!(
@@ -302,6 +341,17 @@ fn guide_output(topic: Option<guide::Topic>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gradle_settings_file_marks_the_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("app/src/main/kotlin");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::write(dir.path().join("settings.gradle.kts"), "").expect("write");
+        assert_eq!(project_root(&nested), dir.path(), "no .git, no pyproject.toml");
+        std::fs::write(dir.path().join("app/pyproject.toml"), "").expect("write");
+        assert_eq!(project_root(&nested), dir.path().join("app"), "pyproject.toml comes first");
+    }
 
     #[test]
     fn base_and_all_are_mutually_exclusive() {
