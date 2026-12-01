@@ -4,6 +4,10 @@
 //! `__all__`, names in dynamic-lookup strings, and `X.register` mentions. The tree-sitter
 //! setup is biston's `parse.rs`.
 //!
+//! This file holds the index types and the Python extractor; a `.kt` file goes
+//! to [`crate::kotlin`], which fills the same types. Each language gets its own
+//! [`Index`]: names never resolve across languages.
+//!
 //! Nothing here resolves a name across files; that is [`crate::resolve`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -13,7 +17,7 @@ use rayon::prelude::*;
 use tree_sitter::Node;
 
 use crate::calls::{Call, Callee, FnId, Function, Scope, TopName};
-use crate::config::{matches_any, Config, EVIDENCE_ONLY};
+use crate::config::{is_kotlin, matches_any, Config, EVIDENCE_ONLY};
 use crate::discovery::SourcePath;
 
 /// Position of a class in [`Index::classes`].
@@ -57,6 +61,12 @@ pub struct Class {
     pub methods: BTreeSet<String>,
     pub abstract_methods: BTreeSet<String>,
     pub keep: Keep,
+    /// Kotlin declares what Python derives from the hierarchy: `Some(true)`
+    /// for an `interface` or an `abstract` or `sealed` class. `None` in Python.
+    pub declared_abstract: Option<bool>,
+    /// Kotlin: `interface` or `abstract class` when `one-impl` may report it
+    /// (not a `fun interface`, not `sealed`, not annotated).
+    pub kind: Option<&'static str>,
 }
 
 /// What a module-level name refers to.
@@ -81,6 +91,12 @@ pub struct FileInfo {
     pub evidence_only: bool,
     pub bindings: HashMap<String, Binding>,
     pub has_star_import: bool,
+    /// Kotlin: the `package` this file declares (`""` for none). A package is
+    /// many files, so [`crate::resolve`] merges their `top` tables by it.
+    pub package: Option<String>,
+    /// Kotlin: what each `import a.b.*` names. `has_star_import` is set from
+    /// these once the repository's packages are known.
+    pub stars: Vec<String>,
     /// Module-level definitions; `None` when a name is bound more than once,
     /// or by anything but a class, a function or a literal.
     pub top: HashMap<String, Option<Symbol>>,
@@ -117,22 +133,26 @@ pub struct Index {
     /// The words of `.py` files that are generated or do not parse: they
     /// are not indexed, but what they mention is still mentioned.
     pub unparsed_words: HashSet<String>,
+    /// Kotlin: the words of `.java`, `.groovy`, `.scala` and `.kts` files and
+    /// of `.kt` files that do not parse. A function or class named there may
+    /// be called or implemented where we cannot see.
+    pub elsewhere: HashSet<String>,
 }
 
 /// Per-file extraction output before class ids are assigned.
-#[derive(Debug, Clone)]
-struct Extracted {
-    info: FileInfo,
-    classes: Vec<Class>,
-    all_names: Vec<String>,
-    strings: Vec<String>,
-    registered: Vec<String>,
-    test_strings: Vec<String>,
-    functions: Vec<Function>,
-    calls: Vec<Call>,
-    refs: Vec<String>,
-    top_names: Vec<(String, TopName)>,
-    dynamic: Vec<(usize, Vec<String>)>,
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Extracted {
+    pub(crate) info: FileInfo,
+    pub(crate) classes: Vec<Class>,
+    pub(crate) all_names: Vec<String>,
+    pub(crate) strings: Vec<String>,
+    pub(crate) registered: Vec<String>,
+    pub(crate) test_strings: Vec<String>,
+    pub(crate) functions: Vec<Function>,
+    pub(crate) calls: Vec<Call>,
+    pub(crate) refs: Vec<String>,
+    pub(crate) top_names: Vec<(String, TopName)>,
+    pub(crate) dynamic: Vec<(usize, Vec<String>)>,
 }
 
 /// Every file parsed, before the index is assembled. Diff mode derives the
@@ -191,10 +211,10 @@ impl Parsed {
         let replaced: Vec<Extracted> = sources
             .par_iter()
             .filter_map(|(relative, source)| {
-                let is_python =
-                    std::path::Path::new(relative).extension().is_some_and(|ext| ext == "py")
-                        && !matches_any(relative, &config.exclude);
-                let source = source.as_deref().filter(|_| is_python)?;
+                let extension = std::path::Path::new(relative).extension();
+                let is_source = extension.is_some_and(|ext| ext == "py" || ext == "kt")
+                    && !matches_any(relative, &config.exclude);
+                let source = source.as_deref().filter(|_| is_source)?;
                 extract(relative, source, &self.roots, config).ok().flatten()
             })
             .collect();
@@ -209,21 +229,56 @@ impl Parsed {
         parsed
     }
 
-    /// Assign ids and merge, in path order.
-    pub fn into_index(self) -> Index {
-        let mut index = Index::default();
-        for extracted in self.files.into_values() {
-            index.add(extracted);
+    /// Assign ids and merge, in path order: the Python index, then the
+    /// Kotlin one. `jvm_words` are the words of the other JVM sources.
+    ///
+    /// To each index a file of the other language is text: the names it
+    /// mentions count as words, like a template's.
+    pub fn into_indexes(self, jvm_words: &HashSet<String>) -> [Index; 2] {
+        let [mut python, mut kotlin] = [Index::default(), Index::default()];
+        for (relative, extracted) in self.files {
+            let (own, other) = if is_kotlin(&relative) {
+                (&mut kotlin, &mut python)
+            } else {
+                (&mut python, &mut kotlin)
+            };
+            other.unparsed_words.extend(extracted.info.mentions.keys().cloned());
+            own.add(extracted);
         }
-        index.unparsed_words = self.unparsed.into_values().flatten().collect();
-        index
+        if !kotlin.files.is_empty() {
+            kotlin.elsewhere.clone_from(jvm_words);
+        }
+        for (relative, words) in self.unparsed {
+            if is_kotlin(&relative) {
+                kotlin.elsewhere.extend(words.iter().cloned());
+            }
+            python.unparsed_words.extend(words.iter().cloned());
+            kotlin.unparsed_words.extend(words);
+        }
+        kotlin.resolve_stars();
+        [python, kotlin]
     }
 }
 
 impl Index {
-    /// Parse `files` and assemble the index in one go.
+    /// Parse `files` and assemble the Python index in one go.
     pub fn build(files: &[SourcePath], projects: &[String], config: &Config) -> Self {
-        Parsed::new(files, projects, config).into_index()
+        let [python, _] = Parsed::new(files, projects, config).into_indexes(&HashSet::new());
+        python
+    }
+
+    /// A Kotlin star import matters only when it may bring in a repository
+    /// name: when a repository package is what it names, or a prefix of it
+    /// (`import a.b.Obj.*`).
+    fn resolve_stars(&mut self) {
+        let packages: HashSet<String> =
+            self.files.iter().filter_map(|file| file.package.clone()).collect();
+        for file in &mut self.files {
+            file.has_star_import = file.stars.iter().any(|star| {
+                packages.contains(star)
+                    || star.match_indices('.').any(|(dot, _)| packages.contains(&star[..dot]))
+            });
+        }
     }
 
     /// Append one file, shifting its file-local class and function positions
@@ -370,7 +425,7 @@ fn mentions(root: Node<'_>, source: &str) -> HashMap<String, Vec<usize>> {
     }
 }
 
-fn is_identifier(name: &str) -> bool {
+pub(crate) fn is_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
         && chars.all(|c| c.is_alphanumeric() || c == '_')
@@ -408,6 +463,9 @@ fn extract(
     {
         return Ok(None);
     }
+    if is_kotlin(relative) {
+        return crate::kotlin::extract(relative, source, config).map(Some);
+    }
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_python::LANGUAGE.into())
@@ -438,7 +496,7 @@ fn extract(
             relative: relative.to_owned(),
             modules,
             is_init,
-            is_test: matches_any(relative, &config.test_paths),
+            is_test: config.is_test(relative),
             evidence_only: matches_any(relative, EVIDENCE_ONLY),
             scopes: vec![Scope::default()],
             ..FileInfo::default()
@@ -742,6 +800,8 @@ impl<'s> Walker<'s> {
             methods,
             abstract_methods,
             keep: self.header_keep(node),
+            declared_abstract: None,
+            kind: None,
         });
         if let Some(body) = node.child_by_field_name("body") {
             let scope = Scope { parent: self.scope, class: Some(id), ..Scope::default() };
@@ -763,8 +823,7 @@ impl<'s> Walker<'s> {
         let colon = node.children(&mut cursor).find(|child| child.kind() == ":");
         let end =
             colon.map_or(start, |colon| colon.start_position().row).max(node.start_position().row);
-        let lines = self.lines.get(start..=end).unwrap_or_default();
-        lines.iter().map(|line| keep_marker(line)).max().unwrap_or(Keep::None)
+        keep_in(self.lines.get(start..=end).unwrap_or_default(), "# dermestes:")
     }
 
     /// `@abstractmethod`, `@abc.abstractmethod`, `@abstractproperty`, ...
@@ -866,9 +925,15 @@ pub(crate) fn join(prefix: &str, name: &str) -> String {
     }
 }
 
+/// The strongest `keep` marker on a definition's header lines; `marker` is
+/// the comment that opens one (`# dermestes:`, or `// dermestes:` in Kotlin).
+pub(crate) fn keep_in(lines: &[&str], marker: &str) -> Keep {
+    lines.iter().map(|line| keep_marker(line, marker)).max().unwrap_or(Keep::None)
+}
+
 /// Read `# dermestes: keep <reason>` from a definition line.
-fn keep_marker(line: &str) -> Keep {
-    let Some((_, after)) = line.split_once("# dermestes:") else { return Keep::None };
+fn keep_marker(line: &str, marker: &str) -> Keep {
+    let Some((_, after)) = line.split_once(marker) else { return Keep::None };
     let Some(reason) = after.trim_start().strip_prefix("keep") else { return Keep::None };
     if !reason.is_empty() && !reason.starts_with(char::is_whitespace) {
         return Keep::None;
@@ -974,10 +1039,26 @@ mod tests {
 
     #[test]
     fn keep_marker_needs_the_whole_word() {
-        assert_eq!(keep_marker("class A:  # dermestes: keep"), Keep::MissingReason, "bare");
-        assert_eq!(keep_marker("class A:  # dermestes: keep  "), Keep::MissingReason, "spaces");
-        assert_eq!(keep_marker("class A:  # dermestes: keeper"), Keep::None, "other word");
-        assert_eq!(keep_marker("class A:  # dermestes: keep api"), Keep::WithReason, "reason");
+        assert_eq!(
+            keep_marker("class A:  # dermestes: keep", "# dermestes:"),
+            Keep::MissingReason,
+            "bare"
+        );
+        assert_eq!(
+            keep_marker("class A:  # dermestes: keep  ", "# dermestes:"),
+            Keep::MissingReason,
+            "spaces"
+        );
+        assert_eq!(
+            keep_marker("class A:  # dermestes: keeper", "# dermestes:"),
+            Keep::None,
+            "other word"
+        );
+        assert_eq!(
+            keep_marker("class A:  # dermestes: keep api", "# dermestes:"),
+            Keep::WithReason,
+            "reason"
+        );
     }
 
     #[test]

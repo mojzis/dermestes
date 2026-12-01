@@ -25,7 +25,7 @@ pub struct Finding {
     pub check: &'static str,
     #[serde(flatten)]
     pub site: Site,
-    /// `ABC` or `Protocol`.
+    /// `ABC` or `Protocol`; in Kotlin, `interface` or `abstract class`.
     pub kind: &'static str,
     /// Abstract methods of an ABC, or methods of a Protocol.
     pub members: usize,
@@ -56,12 +56,14 @@ struct Facts {
     /// make a class abstract: with no abstract methods it is instantiable.
     abc_marker: bool,
     is_protocol: bool,
+    /// [`crate::index::Class::declared_abstract`]
+    declared_abstract: Option<bool>,
     methods: Methods,
 }
 
 impl Facts {
     fn is_abstract(&self) -> bool {
-        self.is_protocol || !self.methods.remaining.is_empty()
+        self.declared_abstract.unwrap_or(self.is_protocol || !self.methods.remaining.is_empty())
     }
 }
 
@@ -100,6 +102,7 @@ impl<'a> Check<'a> {
                     unknown_edge: false,
                     abc_marker: false,
                     is_protocol: false,
+                    declared_abstract: class.declared_abstract,
                     methods: Methods::default(),
                 };
                 for base in &class.bases {
@@ -166,6 +169,7 @@ impl<'a> Check<'a> {
             || self.index.all_names.contains(&class.name)
             || self.index.strings.contains(&class.name)
             || self.index.registered.contains(&class.name)
+            || self.index.elsewhere.contains(&class.name)
             || self.reexported.contains(&id)
             || matches_any(&file.relative, &config.public)
     }
@@ -179,7 +183,10 @@ impl<'a> Check<'a> {
         while let Some(current) = stack.pop() {
             for &child in &self.facts[current].children {
                 if seen.insert(child) {
-                    unknown |= self.facts[child].unknown_edge;
+                    // Kotlin declares whether the child is abstract, so its
+                    // other supertypes do not matter.
+                    unknown |= self.facts[child].unknown_edge
+                        && self.facts[child].declared_abstract.is_none();
                     out.push(child);
                     stack.push(child);
                 }
@@ -193,8 +200,8 @@ impl<'a> Check<'a> {
         let fact = &self.facts[id];
         let declares_abstract = (fact.abc_marker || !class.abstract_methods.is_empty())
             && !fact.methods.remaining.is_empty();
-        if !(fact.is_protocol || declares_abstract)
-            || self.unresolved_names.contains(class.name.as_str())
+        let python = class.declared_abstract.is_none() && (fact.is_protocol || declares_abstract);
+        if !(python || class.kind.is_some()) || self.unresolved_names.contains(class.name.as_str())
         {
             return None;
         }
@@ -205,7 +212,18 @@ impl<'a> Check<'a> {
         let concrete = |c: &ClassId| !self.facts[*c].is_abstract();
         let mut impls: BTreeSet<ClassId> = descendants.iter().copied().filter(concrete).collect();
 
-        let (kind, members, verb) = if fact.is_protocol {
+        let (kind, members, verb) = if let Some(kind) = class.kind {
+            let (members, verb) = if kind == "interface" {
+                (class.methods.len(), "use {impl} directly")
+            } else {
+                (class.abstract_methods.len(), "inline into {impl}")
+            };
+            // A marker interface has nothing to inline.
+            if members == 0 {
+                return None;
+            }
+            (kind, members, verb)
+        } else if fact.is_protocol {
             let methods = &fact.methods.all;
             let lone_dunder = methods.len() == 1 && methods.iter().all(|m| m.starts_with("__"));
             if methods.is_empty() || lone_dunder {

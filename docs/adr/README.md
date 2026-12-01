@@ -9,3 +9,4 @@ supersedes the old one, and a `Superseded by` line added to it.
 
 | # | Decision | Status |
 |---|---|---|
+| 0001 | [Kotlin in the same binary](0001-kotlin-in-the-same-binary.md) | accepted |

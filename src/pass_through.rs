@@ -163,7 +163,7 @@ impl Callers<'_> {
             return None;
         }
         // A public wrapper is the private target's public name.
-        if !private(&function.name) && private(&self.index.functions[target].name) {
+        if !function.private && self.index.functions[target].private {
             return None;
         }
         let (params, receiver) = own_names(function);
@@ -175,7 +175,7 @@ impl Callers<'_> {
         // A constant may be the one value a private wrapper binds. Next to
         // another value, or under a public name, the wrapper is a convention.
         let constant = bound.iter().any(|value| constant(value));
-        if constant && (bound.len() > 1 || !private(&function.name)) {
+        if constant && (bound.len() > 1 || !function.private) {
             return None;
         }
         let same_name = matches!(&call.callee, Callee::Super(_, name) if *name == function.name);
@@ -259,17 +259,12 @@ impl Callers<'_> {
 /// simple statement, not a named predicate, not a type-erasing `Any` wrapper.
 fn single_use(function: &Function) -> bool {
     let body = &function.body;
-    private(&function.name)
+    function.private
         && function.decorators.is_empty()
         && !body.nested
         && body.simple
         && !body.returns_bool
         && !body.any_param
-}
-
-/// `_x`, not a dunder.
-fn private(name: &str) -> bool {
-    name.starts_with('_') && !(name.starts_with("__") && name.ends_with("__"))
 }
 
 /// What a forward wrapper delegates to.

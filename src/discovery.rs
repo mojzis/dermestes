@@ -1,4 +1,4 @@
-//! Find the Python files to index. Copied from biston's walker: gitignore-aware
+//! Find the Python and Kotlin files to index. Copied from biston's walker: gitignore-aware
 //! via the `ignore` crate, then filtered by the `exclude` globs.
 
 use std::collections::HashSet;
@@ -25,7 +25,7 @@ pub struct SourcePath {
 /// What the walk found.
 #[derive(Debug, Clone, Default)]
 pub struct Tree {
-    /// Every non-excluded `.py` file, sorted by relative path.
+    /// Every non-excluded `.py` and `.kt` file, sorted by relative path.
     pub files: Vec<SourcePath>,
     /// Directories holding a `pyproject.toml` (`""` for the root), each a
     /// project whose packages import from there: uv workspace members,
@@ -38,9 +38,29 @@ pub struct Tree {
     /// Directories holding a `py.typed` marker, `/`-ended (`""` for the root):
     /// their packages promise an API to callers outside the repository.
     pub typed: Vec<String>,
-    /// Every identifier-like word in the non-Python text files (templates,
+    /// Every identifier-like word in the other text files (templates,
     /// TOML, YAML, Markdown): a function named there may be used by name.
     pub words: HashSet<String>,
+    /// The words of `.java`, `.groovy`, `.scala` and `.kts` files, also in
+    /// `words`: other JVM code that may call or implement a Kotlin name.
+    pub jvm_words: HashSet<String>,
+    /// Directories holding a `build.gradle(.kts)`, `/`-ended, and whether the
+    /// build publishes a library (its text has `maven-publish` or
+    /// `explicitApi`): public names there may be API.
+    pub gradle: Vec<(String, bool)>,
+}
+
+impl Tree {
+    /// Whether `relative` is in a library module: the nearest ancestor
+    /// directory with a Gradle build file publishes one.
+    pub fn in_library(&self, relative: &str) -> bool {
+        let nearest = self
+            .gradle
+            .iter()
+            .filter(|(dir, _)| relative.starts_with(dir.as_str()))
+            .max_by_key(|(dir, _)| dir.len());
+        nearest.is_some_and(|(_, library)| *library)
+    }
 }
 
 /// Walk `root`. Hidden directories (`.venv`, `.tox`) and gitignored files are skipped.
@@ -51,7 +71,7 @@ pub fn discover(root: &Path, exclude: &[String]) -> Result<Tree> {
         let entry = entry.context("error walking directory")?;
         let path = entry.into_path();
         let name = path.file_name().unwrap_or_default();
-        let is_python = path.extension().is_some_and(|ext| ext == "py");
+        let is_source = path.extension().is_some_and(|ext| ext == "py" || ext == "kt");
         if !path.is_file() {
             continue;
         }
@@ -65,9 +85,15 @@ pub fn discover(root: &Path, exclude: &[String]) -> Result<Tree> {
         if matches_any(&relative, exclude) {
             continue;
         }
-        if is_python {
+        if is_source {
             tree.files.push(SourcePath { path, relative });
             continue;
+        }
+        if name == "build.gradle.kts" || name == "build.gradle" {
+            let dir = relative.strip_suffix(&*name.to_string_lossy()).unwrap_or_default();
+            let library = std::fs::read_to_string(&path)
+                .is_ok_and(|text| text.contains("maven-publish") || text.contains("explicitApi"));
+            tree.gradle.push((dir.to_owned(), library));
         }
         if name == "py.typed" {
             tree.typed.push(relative.strip_suffix("py.typed").unwrap_or_default().to_owned());
@@ -87,10 +113,17 @@ pub fn discover(root: &Path, exclude: &[String]) -> Result<Tree> {
         }
         texts.push(path);
     }
-    tree.words = texts.par_iter().fold(HashSet::new, add_words).reduce(HashSet::new, |mut a, b| {
+    let union = |mut a: HashSet<String>, b| {
         a.extend(b);
         a
+    };
+    let (jvm, other): (Vec<&PathBuf>, Vec<&PathBuf>) = texts.iter().partition(|path| {
+        let ext = path.extension().and_then(|ext| ext.to_str());
+        matches!(ext, Some("java" | "groovy" | "scala" | "kts"))
     });
+    tree.jvm_words = jvm.into_par_iter().fold(HashSet::new, add_words).reduce(HashSet::new, union);
+    tree.words = other.into_par_iter().fold(HashSet::new, add_words).reduce(HashSet::new, union);
+    tree.words.extend(tree.jvm_words.iter().cloned());
     tree.files.sort_by(|a, b| a.relative.cmp(&b.relative));
     tree.projects.sort();
     tree.typed.sort();
@@ -98,6 +131,7 @@ pub fn discover(root: &Path, exclude: &[String]) -> Result<Tree> {
 }
 
 /// The words of `path` if it is a small UTF-8 text file; anything else adds none.
+#[allow(clippy::ptr_arg, reason = "the item type of the partitioned `Vec<&PathBuf>`")]
 fn add_words(mut found: HashSet<String>, path: &PathBuf) -> HashSet<String> {
     let small = std::fs::metadata(path).is_ok_and(|meta| meta.len() <= MAX_TEXT);
     let Some(text) = small
@@ -162,6 +196,31 @@ mod tests {
             vec!["a.py", "pkg/m.py", "z.py"],
             "sorted, .py only, exclude applies at any depth"
         );
+    }
+
+    #[test]
+    fn kotlin_is_source_and_other_jvm_files_are_words() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("lib/src")).expect("mkdir");
+        for (file, text) in [
+            ("A.kt", "fun kotlinName() = 1"),
+            ("B.java", "class B { void javaName() {} }"),
+            ("build.gradle.kts", "plugins { application }"),
+            ("lib/build.gradle.kts", "plugins { `maven-publish` }"),
+            ("lib/src/C.kt", ""),
+            ("notes.md", "prose"),
+        ] {
+            std::fs::write(dir.path().join(file), text).expect("write");
+        }
+        let tree = discover(dir.path(), &[]).expect("walks");
+        let files: Vec<&str> = tree.files.iter().map(|file| file.relative.as_str()).collect();
+        assert_eq!(files, vec!["A.kt", "lib/src/C.kt"], ".kt is source; .java and .kts are text");
+        assert!(tree.jvm_words.contains("javaName") && tree.words.contains("javaName"), "java");
+        assert!(tree.jvm_words.contains("application"), "a .kts script is JVM code");
+        assert!(tree.words.contains("prose") && !tree.jvm_words.contains("prose"), "markdown");
+        assert!(!tree.words.contains("kotlinName"), "source is indexed, not read as words");
+        assert!(tree.in_library("lib/src/C.kt"), "nearest build file publishes");
+        assert!(!tree.in_library("A.kt"), "the root build is an application");
     }
 
     #[test]

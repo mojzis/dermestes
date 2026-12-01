@@ -79,8 +79,13 @@ fn target(index: &Index, tree: &Tree, function: &Function) -> bool {
     let migration = matches!(name, "upgrade" | "downgrade")
         && function.class.is_none()
         && ["revision", "down_revision"].iter().all(|top| file.top.contains_key(*top));
-    let typed = !name.starts_with('_')
-        && tree.typed.iter().any(|dir| file.relative.starts_with(dir.as_str()));
+    // Public API of a typed package, or of a Kotlin library module.
+    let typed = !function.private
+        && if file.package.is_some() {
+            tree.in_library(&file.relative)
+        } else {
+            tree.typed.iter().any(|dir| file.relative.starts_with(dir.as_str()))
+        };
     !function.body.nested
         && !dunder
         && !display_hook

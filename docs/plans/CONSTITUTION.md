@@ -4,7 +4,7 @@
 
 ## Purpose
 
-dermestes finds abstractions in Python code that have not earned their keep, and reports them as deletion candidates an agent can act on.
+dermestes finds abstractions in Python and Kotlin code that have not earned their keep, and reports them as deletion candidates an agent can act on.
 
 It exists because agents write speculative generality quickly: interfaces with one implementation, wrappers with one caller, parameters nobody varies. These are countable, so a machine should count them.
 
@@ -186,7 +186,7 @@ dermestes guide           # agent-oriented usage instructions
 
 Exit codes: `0` no findings, `1` findings, `2` usage or internal error.
 
-Config lives in `[tool.dermestes]` in `pyproject.toml`. Initial keys, nothing else until a real need appears: `exclude`, `test-paths`, `ignore-decorators`, `public` (globs treated as public API and exempt), `disable` (check ids).
+Config lives in `[tool.dermestes]` in `pyproject.toml`, or as the same keys at the top level of `dermestes.toml` in the project root; both present is an error (amendment 7). Initial keys, nothing else until a real need appears: `exclude`, `test-paths`, `ignore-decorators`, `public` (globs treated as public API and exempt), `disable` (check ids).
 
 `examples/**`, `docs/**` and `**/test/resources/**` are indexed but never reported: the explicit parameter is what an example teaches (11 % of findings on feast, 21 % on dlt), yet their calls and value references are still evidence. An explicit `exclude` means "never indexed", for vendored or broken code; it does not turn these defaults off.
 
@@ -210,8 +210,8 @@ const-param bookmaker/images.py:62 compose_strips
 
 ## Engineering rules
 
-- Rust, tree-sitter-python, shipped as a Python wheel via maturin, runnable as `uvx dermestes@latest`.
-- Tests are fixture-driven. Each check has `fixtures/<id>/flag/` and `fixtures/<id>/no_flag/` Python cases with expected output. Every false positive found in the wild becomes a `no_flag` fixture before the fix is written.
+- Rust, tree-sitter-python and tree-sitter Kotlin, shipped as a Python wheel via maturin, runnable as `uvx dermestes@latest`, and as a standalone binary per platform attached to each GitHub release (amendment 7).
+- Tests are fixture-driven. Each check has `fixtures/<id>/flag/` and `fixtures/<id>/no_flag/` Python and Kotlin (`kt_<case>`) cases with expected output. Every false positive found in the wild becomes a `no_flag` fixture before the fix is written.
 - An unparseable file is skipped with a one-line note on stderr. It never fails the run.
 - A generated file, one whose first 5 lines contain `Do not edit` or `DO NOT EDIT`, is skipped: it is fixed at its generator (litestar's `_sync.py`, generated from `_async.py`).
 - Every dependency needs a one-line justification in the PR that adds it. No async runtime. Parallel parsing via rayon is fine.
@@ -219,7 +219,7 @@ const-param bookmaker/images.py:62 compose_strips
 
 ## Non-goals
 
-Auto-fix. Languages other than Python. Editor or LSP integration. Complexity scores. Dashboards.
+Auto-fix. Languages other than Python and Kotlin (Java files are never targets). Editor or LSP integration. Complexity scores. Dashboards.
 
 ## Amendments
 
@@ -309,3 +309,94 @@ From a hand-triaged `--all` run of 0.1.2 on a ~20-package private monorepo
   `sys.path`), and a name imported from two places (a `try`/`except ImportError`
   fallback), are unknown, not external. Already required by "unknown means
   silent"; recorded here because both cases produced breaking suggestions.
+
+### Amendment 7 (2026-11-29)
+
+Reason: the same over-abstraction appears in the Kotlin services next to our Python ones, and no
+Kotlin tool counts users this way (dead code is covered elsewhere; a parameter nobody varies, a
+forwarding wrapper and a test-only function are not).
+
+- **Purpose and non-goals.** "Python code" becomes "Python and Kotlin code". The non-goal becomes
+  "Languages other than Python and Kotlin". Java stays a non-goal: Java files are never targets.
+- **Engineering rules.** Add tree-sitter Kotlin. The wheel stays; a standalone binary per platform
+  is attached to each GitHub release.
+- **Principle 8 still binds.** No `Language` trait and no workspace split. The index picks an
+  extractor by file extension with a `match`. Code moves into a shared function only when the Kotlin
+  extractor needs the same lines the Python one has.
+- **One index per language.** A repository with both gets two indexes and one sorted list of
+  findings. Names never resolve across languages. A file of another language is text: its words
+  count as mentions, like a template's.
+- **Config.** `[tool.dermestes]` in `pyproject.toml`, or the same five keys at the top level of
+  `dermestes.toml` in the project root. Both present is an error (exit 2). No new key:
+  `ignore-decorators` also names Kotlin annotations. Reason: a Kotlin repository has no
+  `pyproject.toml`.
+- **Project root.** After `.git` and `pyproject.toml`, also `settings.gradle.kts` or
+  `settings.gradle`.
+- **Suppression.** `// dermestes: keep <reason>` on any header line of a Kotlin definition, from its
+  first annotation to the line holding the `{` or `=` that opens the body.
+
+**Shared guards in Kotlin.** Everything under "Precision guards" applies. Where a guard names a
+Python construct, the Kotlin one is:
+
+| Python | Kotlin |
+|---|---|
+| private name (`_x`) | the `private` modifier. `internal` counts as public for now. |
+| dunder method | an `operator` function, and `main` |
+| decorated function | annotated function. These do not exempt, because they change binding and not who calls: `@JvmStatic`, `@Suppress`, `@Deprecated`, `@Throws`, `@OptIn`, `@Synchronized`, `@VisibleForTesting`. |
+| class decorator does not exempt | a class annotation exempts the class's constructors (a framework may call them) and nothing else |
+| `__all__`, `__init__` re-export | no equivalent |
+| package with `py.typed` | library module: the nearest ancestor directory with a `build.gradle(.kts)` whose text contains `maven-publish` or `explicitApi` |
+| name used as a value | a callable reference: `::f`, `Type::f`, `obj::f` |
+| string in `getattr`/`patch` | a string literal that is exactly the name, as an annotation argument or as an argument to a call |
+| override of a base method | the `override` modifier. Kotlin spells every override, so a class with a supertype outside the repository exempts only its `override` members, not all of them. |
+| method a subclass overrides | an `open`, `abstract` or interface member that some `override` in the repository matches by name |
+| `if __name__ == "__main__":` | a call inside `fun main` |
+| default test paths | `**/src/test/**`, `**/src/*Test/**`, `**/src/testFixtures/**` |
+
+Kotlin-only guards:
+
+- **Overloads are unknown.** If a class, or a package's top level, declares a function name more
+  than once, calls to that name do not resolve and none of those functions is a target of
+  `const-param` or `pass-through`.
+- **Other JVM callers.** A name that appears as a word in any `.java`, `.groovy`, `.scala` or `.kts`
+  file is a possible caller: the caller-counting checks stay silent on it.
+- **Extension functions** (`fun Type.f()`) are targets of `dead-code` only. Their call sites have an
+  unresolved receiver.
+- **Receivers.** `obj.m(...)` resolves when `obj` is `this`, `super`, an implicit `this` (a bare
+  call inside a class tries the class and its resolved supertypes, then enclosing scopes, then the
+  package and imports), a repository `object`, or a class name with a companion. Any other receiver
+  is a possible call by name, as in Python.
+- **Never targets:** `expect`/`actual` and `external` declarations, and anything in a file with
+  `@file:JvmName` or `@file:JvmMultifileClass`.
+- Imports resolve through `package` declarations and `import a.b.C [as D]`. A file with a star
+  import whose package is a repository package makes every unqualified name in it unknown, unless
+  the file itself or its own package declares the name.
+
+**The checks in Kotlin.**
+
+- **one-impl.** Target: an `interface`, or an `abstract class` with at least one abstract member,
+  whose own supertypes all resolve inside the repository. Not a `fun interface` (a lambda can
+  implement it invisibly), not `sealed`, not annotated. Implementations are counted by declaration:
+  a class, `object`, enum, anonymous `object : T`, or delegation with `by`. An implementation in
+  test code is a fake and vetoes the finding, as for a Protocol. Output kind: `interface` or
+  `abstract class`.
+- **const-param.** As in Python. A default argument counts as the default. "Module constant" means a
+  `const val`, or an `UPPER_CASE` `val` at top level or in an `object`. A primary or secondary
+  constructor is the `__init__` case. Never targets: constructors of a `data class` (`copy` and
+  deserialisers set them), parameters of an `open`, `abstract`, `override` or interface function,
+  `vararg` parameters, and functions with `@JvmOverloads`.
+- **pass-through.** The body is one statement: an expression body (`fun f(a) = g(a)`) or a block
+  holding one `return g(a)` or `g(a)`. The three forms and their gates are unchanged. "`-> bool`"
+  means a declared `Boolean` return type; "`Any` parameter" means `Any` or `Any?`.
+- **dead-code.** A function or method, not local, whose name no production line outside its own
+  body mentions. A public name is flagged only outside a library module (table above).
+
+Every Kotlin rule here is a first draft: no Kotlin corpus existed when it was written. A rule
+changes only with a labelled row as its reason.
+
+**Known misses** (also in `triage.md`): calls through a typed receiver (`repo.find()` where `repo`
+is a constructor property), extension functions outside `dead-code`, overloaded names, anything a
+Java file mentions, `sealed` hierarchies with one subclass.
+
+**Later candidates, not built now:** `open` never overridden, a `sealed` type with one subclass, a
+type parameter with one instantiation, resolving a receiver through its declared type.

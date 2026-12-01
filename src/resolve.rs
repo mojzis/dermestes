@@ -44,6 +44,9 @@ pub struct Resolver<'a> {
     /// `scripts.jira.api`): what the module is imported as when its parent
     /// directory is on `sys.path`.
     suffixes: HashSet<&'a str>,
+    /// Kotlin: each package's top-level names, merged over its files, with
+    /// the file that declares the name; `None` when two declare it.
+    packages: HashMap<&'a str, HashMap<&'a str, Option<usize>>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -65,7 +68,35 @@ impl<'a> Resolver<'a> {
             .keys()
             .flat_map(|name| name.match_indices('.').map(|(dot, _)| &name[dot + 1..]))
             .collect();
-        Self { index, modules, namespaces, suffixes }
+        let mut packages: HashMap<&str, HashMap<&str, Option<usize>>> = HashMap::new();
+        for (file, info) in index.files.iter().enumerate() {
+            let Some(package) = &info.package else { continue };
+            let names = packages.entry(package).or_default();
+            for name in info.top.keys() {
+                names.entry(name).and_modify(|slot| *slot = None).or_insert(Some(file));
+            }
+        }
+        Self { index, modules, namespaces, suffixes, packages }
+    }
+
+    /// `name` among the top-level names of Kotlin `package`: `None` when the
+    /// package does not declare it.
+    fn in_package(&self, package: &str, name: &str) -> Option<Target> {
+        let declared = self.packages.get(package)?.get(name)?;
+        Some(declared.and_then(|file| self.top(file, name)).unwrap_or(Target::Unknown))
+    }
+
+    /// Whether `file`'s own Kotlin package declares `name`, in any file.
+    pub fn package_declares(&self, file: usize, name: &str) -> bool {
+        let package = self.index.files[file].package.as_deref();
+        package.is_some_and(|package| self.in_package(package, name).is_some())
+    }
+
+    /// Kotlin `a.b.f`, fully qualified: `f` of repository package `a.b`.
+    /// `None` when `parts` is not a repository package.
+    pub fn qualified(&self, parts: &[String], name: &str) -> Option<Target> {
+        let package = parts.join(".");
+        self.packages.contains_key(package.as_str()).then(|| self.symbol(&package, name, 0))
     }
 
     /// Resolve `parts` (e.g. `["core", "sinks", "Sink"]`) in `file`'s module scope.
@@ -101,7 +132,10 @@ impl<'a> Resolver<'a> {
         match self.index.files[file].bindings.get(name) {
             Some(binding) => self.follow(binding, 0),
             None if name == "object" => Target::Object,
-            None => Target::Unknown,
+            None => {
+                let package = self.index.files[file].package.as_deref();
+                package.and_then(|p| self.in_package(p, name)).unwrap_or(Target::Unknown)
+            }
         }
     }
 
@@ -128,6 +162,9 @@ impl<'a> Resolver<'a> {
         if hops > MAX_HOPS {
             return Target::Unknown;
         }
+        if !self.packages.is_empty() {
+            return self.in_package(module, name).unwrap_or_else(|| self.outside(module));
+        }
         let submodule = format!("{module}.{name}");
         match self.modules.get(module) {
             Some(Some(file)) => {
@@ -152,6 +189,20 @@ impl<'a> Resolver<'a> {
                 Target::External if self.suffixes.contains(module) => Target::Unknown,
                 target => target,
             },
+        }
+    }
+}
+
+impl Resolver<'_> {
+    /// A Kotlin import path no repository package declares. Under a
+    /// repository package it may be a nested class, an `object` member or a
+    /// name we do not index, so it is unknown; anywhere else it is external.
+    fn outside(&self, path: &str) -> Target {
+        let ends = path.match_indices('.').map(|(dot, _)| dot).chain([path.len()]);
+        if ends.into_iter().any(|end| self.packages.contains_key(&path[..end])) {
+            Target::Unknown
+        } else {
+            Target::External
         }
     }
 }

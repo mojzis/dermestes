@@ -40,7 +40,8 @@ pub struct Finding {
 pub fn run(index: &Index, config: &Config) -> Vec<Finding> {
     let check = Callers::new(index);
     let mut findings: Vec<Finding> = (0..index.functions.len())
-        .filter(|&id| !check.exempt(id, config))
+        // A parameter of an overridable Kotlin function belongs to its overrides too.
+        .filter(|&id| !check.exempt(id, config) && !index.functions[id].open)
         .flat_map(|id| check.findings(id))
         .collect();
     findings.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
@@ -248,13 +249,20 @@ pub(crate) fn bind<'c>(
     let has = |kind: ParamKind| params.iter().any(|param| param.kind == kind);
     let mut bound: HashMap<&'c str, &'c Value> = HashMap::new();
     let mut index = skip;
-    for arg in &call.args {
+    // A Kotlin trailing lambda is the last parameter's argument.
+    let (args, trailing) = match call.args.split_last() {
+        Some((Arg::Positional(lambda), rest)) if call.trailing => (rest, Some(lambda)),
+        _ => (&call.args[..], None),
+    };
+    if let Some(lambda) = trailing {
+        bound.insert(params.last()?.name.as_str(), lambda);
+    }
+    for arg in args {
         match arg {
             Arg::Positional(value) => {
                 match positional.get(index) {
-                    Some(name) => {
-                        bound.insert(name, value);
-                    }
+                    Some(name) if bound.insert(name, value).is_some() => return None,
+                    Some(_) => {}
                     None if has(ParamKind::VarArgs) => {}
                     None => return None,
                 }
